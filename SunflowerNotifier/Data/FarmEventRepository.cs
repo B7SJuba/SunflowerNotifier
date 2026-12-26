@@ -4,15 +4,19 @@ using SunflowerNotifier.Models;
 
 namespace SunflowerNotifier.Data;
 
-public record NotificationOutboxItem(
+public record NotificationOutboxEntry(
     long Id,
-    long TelegramUserId,
     string EventKey,
-    string FarmId,
-    string Category,
     string Name,
     string NodeId,
     int Attempts
+);
+
+public record NotificationOutboxGroup(
+    long TelegramUserId,
+    string FarmId,
+    string Category,
+    List<NotificationOutboxEntry> Items
 );
 
 public class FarmEventRepository
@@ -34,7 +38,7 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // DATABASE INITIALIZATION
+    // 1. DATABASE INITIALIZATION AND MIGRATION
     // =========================================================
 
     public async Task InitializeAsync(
@@ -72,8 +76,7 @@ public class FarmEventRepository
 
         await command.ExecuteNonQueryAsync(cancellationToken);
 
-        // Check whether NotificationOutbox already exists
-        // and whether it supports multiple Telegram recipients.
+        // Check the existing NotificationOutbox schema.
         var columns = new HashSet<string>(
             StringComparer.OrdinalIgnoreCase);
 
@@ -100,25 +103,25 @@ public class FarmEventRepository
         }
         else if (!columns.Contains("TelegramUserId"))
         {
-            // Migrate the old single-recipient outbox.
-            var migrationCommand = connection.CreateCommand();
-            migrationCommand.Transaction = transaction;
+            // Migrate the previous single-recipient outbox.
+            var renameCommand = connection.CreateCommand();
+            renameCommand.Transaction = transaction;
 
-            migrationCommand.CommandText = """
+            renameCommand.CommandText = """
                 ALTER TABLE NotificationOutbox
                 RENAME TO NotificationOutbox_Legacy;
                 """;
 
-            await migrationCommand.ExecuteNonQueryAsync(cancellationToken);
+            await renameCommand.ExecuteNonQueryAsync(cancellationToken);
 
             await CreateOutboxTableAsync(
                 connection,
                 transaction,
                 cancellationToken);
 
-            // Distribute old pending notifications to currently
-            // registered users who are subscribed to that category.
-            migrationCommand = connection.CreateCommand();
+            // Recreate pending notifications for active users
+            // assigned to the corresponding farms.
+            var migrationCommand = connection.CreateCommand();
             migrationCommand.Transaction = transaction;
 
             migrationCommand.CommandText = """
@@ -184,6 +187,19 @@ public class FarmEventRepository
 
         await indexCommand.ExecuteNonQueryAsync(cancellationToken);
 
+        // Recover notifications that were being processed when
+        // the application was previously stopped.
+        var recoveryCommand = connection.CreateCommand();
+        recoveryCommand.Transaction = transaction;
+
+        recoveryCommand.CommandText = """
+            UPDATE NotificationOutbox
+            SET Status = 'Pending'
+            WHERE Status = 'Processing';
+            """;
+
+        await recoveryCommand.ExecuteNonQueryAsync(cancellationToken);
+
         transaction.Commit();
     }
 
@@ -217,7 +233,7 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // FARM EVENT RECONCILIATION
+    // 2. FARM EVENT RECONCILIATION
     // =========================================================
 
     public async Task ReconcileAsync(
@@ -230,7 +246,7 @@ public class FarmEventRepository
 
         using var transaction = connection.BeginTransaction();
 
-        // Get currently pending events for this farm.
+        // Retrieve all currently pending events for this farm.
         var existingEvents = new Dictionary<string, string>();
 
         var selectCommand = connection.CreateCommand();
@@ -266,6 +282,7 @@ public class FarmEventRepository
 
             if (existingEvents.ContainsKey(resource.EventKey))
             {
+                // Update an existing pending event.
                 var updateCommand = connection.CreateCommand();
                 updateCommand.Transaction = transaction;
 
@@ -302,6 +319,7 @@ public class FarmEventRepository
             }
             else if (resource.ReadyAt > now)
             {
+                // Insert a new future event.
                 var insertCommand = connection.CreateCommand();
                 insertCommand.Transaction = transaction;
 
@@ -348,7 +366,7 @@ public class FarmEventRepository
             }
         }
 
-        // Cancel pending events that disappeared from the latest snapshot.
+        // Cancel pending events that disappeared from the snapshot.
         foreach (var existingKey in existingEvents.Keys)
         {
             if (activeKeys.Contains(existingKey))
@@ -383,7 +401,7 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // DUE EVENTS
+    // 3. GET DUE EVENTS
     // =========================================================
 
     public async Task<List<FarmResource>> GetDueEventsAsync(
@@ -423,6 +441,7 @@ public class FarmEventRepository
         return resources;
     }
 
+    // Retained for compatibility with the earlier implementation.
     public async Task MarkAsSentAsync(
         string eventKey,
         CancellationToken cancellationToken = default)
@@ -445,7 +464,7 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // QUEUE NOTIFICATIONS PER TELEGRAM USER
+    // 4. QUEUE DUE EVENTS PER TELEGRAM USER
     // =========================================================
 
     public async Task<int> QueueDueEventsAsync(
@@ -456,9 +475,10 @@ public class FarmEventRepository
 
         using var transaction = connection.BeginTransaction();
 
+        // One timestamp identifies this queue batch.
+        // All events queued in this operation share the same timestamp.
         var now = DateTimeOffset.UtcNow.UtcDateTime.ToString("O");
 
-        // Create one outbox record for every eligible recipient.
         var insertCommand = connection.CreateCommand();
         insertCommand.Transaction = transaction;
 
@@ -496,16 +516,10 @@ public class FarmEventRepository
 
         insertCommand.Parameters.AddWithValue("$now", now);
 
-        await insertCommand.ExecuteNonQueryAsync(cancellationToken);
+        var inserted = await insertCommand.ExecuteNonQueryAsync(
+            cancellationToken);
 
-        var countCommand = connection.CreateCommand();
-        countCommand.Transaction = transaction;
-        countCommand.CommandText = "SELECT changes();";
-
-        var inserted = Convert.ToInt32(
-            await countCommand.ExecuteScalarAsync(cancellationToken));
-
-        // Update each event's status after checking its recipients.
+        // Move events out of Pending after processing their recipients.
         var updateCommand = connection.CreateCommand();
         updateCommand.Transaction = transaction;
 
@@ -516,7 +530,11 @@ public class FarmEventRepository
                     SELECT 1
                     FROM NotificationOutbox o
                     WHERE o.EventKey = FarmEvents.EventKey
-                      AND o.Status IN ('Pending', 'Processing', 'Failed')
+                      AND o.Status IN (
+                          'Pending',
+                          'Processing',
+                          'Failed'
+                      )
                 )
                 THEN 'Queued'
 
@@ -544,10 +562,10 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // CLAIM NEXT NOTIFICATION FOR DELIVERY
+    // 5. GET AND CLAIM NEXT NOTIFICATION GROUP
     // =========================================================
 
-    public async Task<NotificationOutboxItem?> TryGetNextOutboxItemAsync(
+    public async Task<NotificationOutboxGroup?> TryGetNextOutboxGroupAsync(
         CancellationToken cancellationToken = default)
     {
         await using var connection = CreateConnection();
@@ -555,7 +573,9 @@ public class FarmEventRepository
 
         using var transaction = connection.BeginTransaction();
 
-        // Do not send old notifications to users who have changed farms
+        var now = DateTimeOffset.UtcNow.UtcDateTime.ToString("O");
+
+        // Cancel pending messages for users who changed farms
         // or are no longer active.
         var cleanupCommand = connection.CreateCommand();
         cleanupCommand.Transaction = transaction;
@@ -577,20 +597,16 @@ public class FarmEventRepository
 
         await cleanupCommand.ExecuteNonQueryAsync(cancellationToken);
 
-        // Select the oldest notification that is ready for delivery.
+        // Find the oldest eligible notification group.
         var selectCommand = connection.CreateCommand();
         selectCommand.Transaction = transaction;
 
         selectCommand.CommandText = """
             SELECT
-                o.Id,
                 o.TelegramUserId,
-                o.EventKey,
                 o.FarmId,
                 o.Category,
-                o.Name,
-                o.NodeId,
-                o.Attempts
+                o.CreatedAt
             FROM NotificationOutbox o
             INNER JOIN TelegramUsers u
                 ON u.TelegramUserId = o.TelegramUserId
@@ -605,33 +621,77 @@ public class FarmEventRepository
             LIMIT 1;
             """;
 
-        selectCommand.Parameters.AddWithValue(
-            "$now",
-            DateTimeOffset.UtcNow.UtcDateTime.ToString("O"));
+        selectCommand.Parameters.AddWithValue("$now", now);
 
-        NotificationOutboxItem? item = null;
+        long telegramUserId;
+        string farmId;
+        string category;
+        string createdAt;
 
         await using (var reader =
             await selectCommand.ExecuteReaderAsync(cancellationToken))
         {
-            if (await reader.ReadAsync(cancellationToken))
+            if (!await reader.ReadAsync(cancellationToken))
             {
-                item = new NotificationOutboxItem(
+                transaction.Commit();
+                return null;
+            }
+
+            telegramUserId = reader.GetInt64(0);
+            farmId = reader.GetString(1);
+            category = reader.GetString(2);
+            createdAt = reader.GetString(3);
+        }
+
+        // Retrieve every notification belonging to this exact group.
+        var items = new List<NotificationOutboxEntry>();
+
+        var groupCommand = connection.CreateCommand();
+        groupCommand.Transaction = transaction;
+
+        groupCommand.CommandText = """
+            SELECT
+                Id,
+                EventKey,
+                Name,
+                NodeId,
+                Attempts
+            FROM NotificationOutbox
+            WHERE TelegramUserId = $userId
+              AND FarmId = $farmId
+              AND Category = $category
+              AND CreatedAt = $createdAt
+              AND Status = 'Pending'
+              AND (
+                  NextAttemptAt IS NULL
+                  OR NextAttemptAt <= $now
+              )
+            ORDER BY Name, Id;
+            """;
+
+        groupCommand.Parameters.AddWithValue("$userId", telegramUserId);
+        groupCommand.Parameters.AddWithValue("$farmId", farmId);
+        groupCommand.Parameters.AddWithValue("$category", category);
+        groupCommand.Parameters.AddWithValue("$createdAt", createdAt);
+        groupCommand.Parameters.AddWithValue("$now", now);
+
+        await using (var reader =
+            await groupCommand.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                items.Add(new NotificationOutboxEntry(
                     reader.GetInt64(0),
-                    reader.GetInt64(1),
+                    reader.GetString(1),
                     reader.GetString(2),
                     reader.GetString(3),
-                    reader.GetString(4),
-                    reader.GetString(5),
-                    reader.GetString(6),
-                    reader.GetInt32(7));
+                    reader.GetInt32(4)));
             }
         }
 
-        if (item != null)
+        // Claim all items in this group.
+        foreach (var item in items)
         {
-            // Claim the notification so another dispatcher cannot
-            // pick up the same pending record.
             var claimCommand = connection.CreateCommand();
             claimCommand.Transaction = transaction;
 
@@ -644,24 +704,27 @@ public class FarmEventRepository
 
             claimCommand.Parameters.AddWithValue("$id", item.Id);
 
-            var claimed = await claimCommand.ExecuteNonQueryAsync(
-                cancellationToken);
-
-            if (claimed == 0)
-                item = null;
+            await claimCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
         transaction.Commit();
 
-        return item;
+        if (items.Count == 0)
+            return null;
+
+        return new NotificationOutboxGroup(
+            telegramUserId,
+            farmId,
+            category,
+            items);
     }
 
     // =========================================================
-    // SUCCESSFUL DELIVERY
+    // 6. MARK GROUP AS DELIVERED
     // =========================================================
 
-    public async Task MarkOutboxDeliveredAsync(
-        long id,
+    public async Task MarkOutboxGroupDeliveredAsync(
+        NotificationOutboxGroup group,
         CancellationToken cancellationToken = default)
     {
         await using var connection = CreateConnection();
@@ -669,28 +732,36 @@ public class FarmEventRepository
 
         using var transaction = connection.BeginTransaction();
 
-        var outboxCommand = connection.CreateCommand();
-        outboxCommand.Transaction = transaction;
+        // Mark every item in the group as delivered.
+        foreach (var item in group.Items)
+        {
+            var command = connection.CreateCommand();
+            command.Transaction = transaction;
 
-        outboxCommand.CommandText = """
-            UPDATE NotificationOutbox
-            SET Status = 'Delivered',
-                LastError = NULL,
-                NextAttemptAt = NULL
-            WHERE Id = $id
-              AND Status = 'Processing';
-            """;
+            command.CommandText = """
+                UPDATE NotificationOutbox
+                SET Status = 'Delivered',
+                    LastError = NULL,
+                    NextAttemptAt = NULL
+                WHERE Id = $id
+                  AND Status = 'Processing';
+                """;
 
-        outboxCommand.Parameters.AddWithValue("$id", id);
+            command.Parameters.AddWithValue("$id", item.Id);
 
-        await outboxCommand.ExecuteNonQueryAsync(cancellationToken);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
 
-        // Mark the farm event Sent only when no recipient is still
-        // waiting for delivery or retry.
+        // Update the associated farm events.
+        // An event is Sent only when it has no remaining deliveries.
+        var eventKeys = group.Items
+            .Select((item, index) => $"$event{index}")
+            .ToList();
+
         var eventCommand = connection.CreateCommand();
         eventCommand.Transaction = transaction;
 
-        eventCommand.CommandText = """
+        eventCommand.CommandText = $"""
             UPDATE FarmEvents
             SET Status = CASE
                 WHEN EXISTS (
@@ -702,21 +773,26 @@ public class FarmEventRepository
                 THEN 'Sent'
                 ELSE 'Cancelled'
             END
-            WHERE EventKey = (
-                SELECT EventKey
-                FROM NotificationOutbox
-                WHERE Id = $id
-            )
-            AND Status = 'Queued'
-            AND NOT EXISTS (
-                SELECT 1
-                FROM NotificationOutbox o
-                WHERE o.EventKey = FarmEvents.EventKey
-                  AND o.Status IN ('Pending', 'Processing', 'Failed')
-            );
+            WHERE EventKey IN ({string.Join(", ", eventKeys)})
+              AND Status = 'Queued'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM NotificationOutbox o
+                  WHERE o.EventKey = FarmEvents.EventKey
+                    AND o.Status IN (
+                        'Pending',
+                        'Processing',
+                        'Failed'
+                    )
+              );
             """;
 
-        eventCommand.Parameters.AddWithValue("$id", id);
+        for (var i = 0; i < group.Items.Count; i++)
+        {
+            eventCommand.Parameters.AddWithValue(
+                eventKeys[i],
+                group.Items[i].EventKey);
+        }
 
         await eventCommand.ExecuteNonQueryAsync(cancellationToken);
 
@@ -724,49 +800,56 @@ public class FarmEventRepository
     }
 
     // =========================================================
-    // FAILED DELIVERY AND RETRIES
+    // 7. RECORD GROUP DELIVERY FAILURE AND RETRY
     // =========================================================
 
-    public async Task RecordOutboxFailureAsync(
-        long id,
-        int attempts,
+    public async Task RecordOutboxGroupFailureAsync(
+        NotificationOutboxGroup group,
         string error,
         CancellationToken cancellationToken = default)
     {
-        attempts = Math.Max(1, attempts);
-
-        var delayMinutes = Math.Min(
-            Math.Pow(2, attempts),
-            60);
-
-        var nextAttempt = DateTimeOffset.UtcNow
-            .AddMinutes(delayMinutes)
-            .UtcDateTime
-            .ToString("O");
-
         if (error.Length > 2000)
             error = error[..2000];
 
         await using var connection = CreateConnection();
         await connection.OpenAsync(cancellationToken);
 
-        var command = connection.CreateCommand();
+        using var transaction = connection.BeginTransaction();
 
-        command.CommandText = """
-            UPDATE NotificationOutbox
-            SET Status = 'Pending',
-                Attempts = $attempts,
-                NextAttemptAt = $nextAttempt,
-                LastError = $error
-            WHERE Id = $id
-              AND Status = 'Processing';
-            """;
+        foreach (var item in group.Items)
+        {
+            var attempts = item.Attempts + 1;
 
-        command.Parameters.AddWithValue("$id", id);
-        command.Parameters.AddWithValue("$attempts", attempts);
-        command.Parameters.AddWithValue("$nextAttempt", nextAttempt);
-        command.Parameters.AddWithValue("$error", error);
+            var delayMinutes = Math.Min(
+                Math.Pow(2, attempts),
+                60);
 
-        await command.ExecuteNonQueryAsync(cancellationToken);
+            var nextAttempt = DateTimeOffset.UtcNow
+                .AddMinutes(delayMinutes)
+                .UtcDateTime
+                .ToString("O");
+
+            var command = connection.CreateCommand();
+            command.Transaction = transaction;
+
+            command.CommandText = """
+                UPDATE NotificationOutbox
+                SET Status = 'Pending',
+                    Attempts = $attempts,
+                    NextAttemptAt = $nextAttempt,
+                    LastError = $error
+                WHERE Id = $id
+                  AND Status = 'Processing';
+                """;
+
+            command.Parameters.AddWithValue("$id", item.Id);
+            command.Parameters.AddWithValue("$attempts", attempts);
+            command.Parameters.AddWithValue("$nextAttempt", nextAttempt);
+            command.Parameters.AddWithValue("$error", error);
+
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        transaction.Commit();
     }
 }

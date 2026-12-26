@@ -37,7 +37,7 @@ public class FarmPollingWorker : BackgroundService
 
         _pollSeconds = Math.Max(
             5,
-            configuration.GetValue<int>("PollSeconds", 30)
+            configuration.GetValue<int>("PollSeconds", 20)
         );
     }
 

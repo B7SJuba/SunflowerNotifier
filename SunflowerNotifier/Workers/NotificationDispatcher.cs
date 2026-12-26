@@ -30,11 +30,11 @@ public class NotificationDispatcher : BackgroundService
         {
             try
             {
-                var notification =
-                    await _eventRepository.TryGetNextOutboxItemAsync(
+                var group =
+                    await _eventRepository.TryGetNextOutboxGroupAsync(
                         stoppingToken);
 
-                if (notification == null)
+                if (group == null)
                 {
                     await Task.Delay(
                         TimeSpan.FromSeconds(2),
@@ -43,59 +43,9 @@ public class NotificationDispatcher : BackgroundService
                     continue;
                 }
 
-                _logger.LogInformation(
-                    "Sending notification {NotificationId} to Telegram user {TelegramUserId}",
-                    notification.Id,
-                    notification.TelegramUserId);
-
-                var message = $"""
-                    🌻 *Sunflower Land Notification*
-
-                    Your resource is ready!
-
-                    📦 Resource: {notification.Name}
-                    🏷 Category: {notification.Category}
-                    🌾 Farm ID: {notification.FarmId}
-                    """;
-
-                try
-                {
-                    await _bot.SendMessage(
-                        chatId: notification.TelegramUserId,
-                        text: message,
-                        cancellationToken: stoppingToken);
-
-                    await _eventRepository.MarkOutboxDeliveredAsync(
-                        notification.Id,
-                        stoppingToken);
-
-                    _logger.LogInformation(
-                        "Notification {NotificationId} successfully sent to {TelegramUserId}",
-                        notification.Id,
-                        notification.TelegramUserId);
-                }
-                catch (OperationCanceledException)
-                    when (stoppingToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    var attempts = notification.Attempts + 1;
-
-                    _logger.LogError(
-                        ex,
-                        "Failed to send notification {NotificationId} to {TelegramUserId}. Attempt {Attempts}",
-                        notification.Id,
-                        notification.TelegramUserId,
-                        attempts);
-
-                    await _eventRepository.RecordOutboxFailureAsync(
-                        notification.Id,
-                        attempts,
-                        ex.Message,
-                        stoppingToken);
-                }
+                await SendGroupedNotificationAsync(
+                    group,
+                    stoppingToken);
             }
             catch (OperationCanceledException)
                 when (stoppingToken.IsCancellationRequested)
@@ -116,5 +66,92 @@ public class NotificationDispatcher : BackgroundService
 
         _logger.LogInformation(
             "Notification dispatcher stopped.");
+    }
+
+    private async Task SendGroupedNotificationAsync(
+        NotificationOutboxGroup group,
+        CancellationToken cancellationToken)
+    {
+        if (group.Items.Count == 0)
+            return;
+
+        // Group resources by name and count them.
+        var resourceSummary = group.Items
+            .GroupBy(
+                item => item.Name,
+                StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Key)
+            .Select(g => new
+            {
+                Name = g.Key,
+                Count = g.Count()
+            })
+            .ToList();
+
+        var resourceLines = string.Join(
+            "\n",
+            resourceSummary.Select(resource =>
+                $"• {resource.Name}: {resource.Count} ready"));
+
+        var totalResources = group.Items.Count;
+
+        var message = $"""
+            🌻 Sunflower Land
+
+            Your resources are ready!
+
+            🏷 Category: {group.Category}
+
+            {resourceLines}
+
+            📦 Total: {totalResources}
+
+            🌾 Farm ID: {group.FarmId}
+            """;
+
+        _logger.LogInformation(
+            "Sending grouped notification. User: {UserId}, Farm: {FarmId}, Category: {Category}, Resources: {Count}",
+            group.TelegramUserId,
+            group.FarmId,
+            group.Category,
+            totalResources);
+
+        try
+        {
+            await _bot.SendMessage(
+                chatId: group.TelegramUserId,
+                text: message,
+                cancellationToken: cancellationToken);
+
+            await _eventRepository.MarkOutboxGroupDeliveredAsync(
+                group,
+                cancellationToken);
+
+            _logger.LogInformation(
+                "Grouped notification delivered. User: {UserId}, Farm: {FarmId}, Category: {Category}, Resources: {Count}",
+                group.TelegramUserId,
+                group.FarmId,
+                group.Category,
+                totalResources);
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to send grouped notification. User: {UserId}, Farm: {FarmId}, Category: {Category}",
+                group.TelegramUserId,
+                group.FarmId,
+                group.Category);
+
+            await _eventRepository.RecordOutboxGroupFailureAsync(
+                group,
+                ex.Message,
+                cancellationToken);
+        }
     }
 }
