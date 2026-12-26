@@ -361,3 +361,9 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+SunflowerNotifier/appsettings.json
+/SunflowerNotifier/appsettings.Development.json
+/SunflowerNotifier/appsettings.json
+SunflowerNotifier/appsettings.Development.json
+SunflowerNotifier/appsettings.json
+SunflowerNotifier/sunflower.db
